@@ -10,6 +10,8 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 import streamlit as st
+from sklearn.compose import ColumnTransformer
+from sklearn.preprocessing import OneHotEncoder
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -93,6 +95,32 @@ def load_data(path: str) -> pd.DataFrame:
 
 
 df = load_data(DATA_PATH)
+
+
+# ---------------------------------------------------------------------------
+# Pre-processing used by the model
+# ---------------------------------------------------------------------------
+def build_preprocessor() -> ColumnTransformer:
+    """One-hot encode the categorical predictors, keep the numeric ones as they are.
+
+    This object is NOT fitted here. In Tab 5 it is placed inside a Pipeline and
+    fitted on the training set only, so no information from the test set leaks
+    into it. handle_unknown="ignore" means that a category that was not seen in
+    the training set (e.g. a month that is missing from the data) does not
+    crash the prediction - it is simply encoded as all zeros.
+    """
+    return ColumnTransformer(
+        transformers=[
+            (
+                "categorical",
+                OneHotEncoder(handle_unknown="ignore", sparse_output=False),
+                CATEGORICAL_FEATURES,
+            ),
+            # Numeric columns are passed through without scaling, because the
+            # Random Forest model does not need it (see the scale check in Tab 3).
+            ("numeric", "passthrough", NUMERIC_FEATURES),
+        ]
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -535,7 +563,254 @@ with tab2:
                     f"left immediately."
                 )
 with tab3:
-    st.info("Coming soon: missing values, correlation heatmap, encoding and scale check.")
+    st.info(
+        "**Data leakage note.** In this tab the techniques are *demonstrated on "
+        "the whole dataset* to explore and explain the data. The data used for "
+        "modelling is prepared differently: every step that learns something "
+        "from the data (here: the list of categories of the one-hot encoder) is "
+        "placed inside a scikit-learn `Pipeline` and **fitted on the training "
+        "set only** in Tab 5. The same fitted pipeline is then applied to the "
+        "test set and to the user's input in Tab 6."
+    )
+
+    # ------------------------------------------------------------------
+    # Step 1 - Missing values
+    # ------------------------------------------------------------------
+    st.subheader("Step 1 - Missing value detection")
+    missing = df.isna().sum().rename("Missing values").to_frame()
+    missing["Share (%)"] = (missing["Missing values"] / len(df) * 100).round(2)
+
+    chart, text = st.columns([1, 1])
+    with chart:
+        st.dataframe(missing)
+    with text:
+        st.markdown(
+            f"""
+**Result: the dataset has no missing values** ({int(df.isna().sum().sum())}
+missing cells in {df.shape[0]:,} rows x {df.shape[1]} columns).
+
+**Decision:** no imputation is needed, so the pipeline does not contain a
+`SimpleImputer`. The prediction form in Tab 6 also requires a value for every
+variable, so the model never receives an empty input.
+"""
+        )
+
+    st.divider()
+
+    # ------------------------------------------------------------------
+    # Step 2 - Duplicate rows
+    # ------------------------------------------------------------------
+    st.subheader("Step 2 - Duplicate rows")
+    dup_mask = df.duplicated(keep=False)  # all copies of a repeated row
+    extra_copies = int(df.duplicated().sum())  # copies beyond the first one
+
+    st.markdown(
+        f"{extra_copies} rows are exact copies of another row "
+        f"({int(dup_mask.sum())} rows are involved in total). "
+        f"Summary of these rows:"
+    )
+    st.dataframe(df.loc[dup_mask, NUMERIC_FEATURES + [TARGET]].describe().T.round(3))
+    st.markdown(
+        f"""
+**What we see:** every duplicated row is a *one-page visit*: 1-2 product pages,
+0 seconds of duration, bounce and exit rates of 0.2 (the maximum), `PageValues`
+= 0, and **none of them ended with a purchase**
+({int(df.loc[dup_mask, TARGET].sum())} purchases).
+
+**Decision: we keep them.** Each row of this dataset is a session of a
+different user. Such short visits have so few possible values that different
+visitors produce identical rows - they are real, very common sessions, not
+copying errors. Removing them would make bounce visits look rarer than they are
+in reality.
+"""
+    )
+
+    st.divider()
+
+    # ------------------------------------------------------------------
+    # Step 3 - Correlation analysis with a heatmap
+    # ------------------------------------------------------------------
+    st.subheader("Step 3 - Correlation analysis of the numeric variables")
+    corr = df[NUMERIC_FEATURES].corr()
+
+    chart, text = st.columns([3, 2])
+    with chart:
+        fig, ax = plt.subplots(figsize=(8, 6.5))
+        # Hide the upper triangle: it is a mirror of the lower one.
+        mask = np.triu(np.ones_like(corr, dtype=bool))
+        sns.heatmap(
+            corr,
+            mask=mask,
+            annot=True,
+            fmt=".2f",
+            cmap="coolwarm",
+            vmin=-1,
+            vmax=1,
+            linewidths=0.5,
+            cbar_kws={"label": "Pearson correlation (r)"},
+            ax=ax,
+        )
+        ax.set_title("Correlation heatmap of the numeric predictors")
+        st.pyplot(fig)
+        plt.close(fig)
+
+    with text:
+        # List the pairs with |r| >= 0.5, strongest first.
+        pairs = (
+            corr.where(np.triu(np.ones_like(corr, dtype=bool), k=1))
+            .stack()
+            .rename("r")
+            .reset_index()
+            .rename(columns={"level_0": "Variable 1", "level_1": "Variable 2"})
+        )
+        pairs = pairs.loc[pairs["r"].abs() >= 0.5]
+        pairs = pairs.reindex(pairs["r"].abs().sort_values(ascending=False).index)
+        st.markdown("**Strongly related pairs (|r| >= 0.5)**")
+        st.dataframe(pairs.round(2), hide_index=True)
+        st.markdown(
+            """
+**Interpretation:**
+- `BounceRates` and `ExitRates` are almost the same signal (r = 0.91), as the
+  scatter plot in Tab 2 already showed.
+- Each *page count* is strongly related to its own *duration* (more pages
+  visited means more time spent), most strongly for product pages (r = 0.86).
+- All other pairs are weak, so most variables add their own information.
+
+**Decision: we keep all variables.** Random Forest is not harmed by redundant
+variables (they only share the importance between them). Tab 4 checks which
+of each pair is more useful for the prediction.
+"""
+        )
+
+    st.divider()
+
+    # ------------------------------------------------------------------
+    # Step 4 - Encoding of the categorical variables
+    # ------------------------------------------------------------------
+    st.subheader("Step 4 - One-hot encoding of the categorical variables")
+    n_categories = df[CATEGORICAL_FEATURES].nunique().rename("Number of categories")
+    st.markdown(
+        """
+scikit-learn models only accept numbers. `Month` and `VisitorType` are text,
+`Weekend` is True/False, and `OperatingSystems`, `Browser`, `Region` and
+`TrafficType` are integer *codes* - their order means nothing (Region 3 is not
+"more" than Region 1). Feeding these codes as numbers would invent an order
+that does not exist, so **all 7 categorical variables are one-hot encoded**:
+every category becomes its own 0/1 column.
+"""
+    )
+
+    # Demonstration only: fit the encoder on the whole dataset to show the result.
+    demo_preprocessor = build_preprocessor()
+    encoded = demo_preprocessor.fit_transform(df[NUMERIC_FEATURES + CATEGORICAL_FEATURES])
+    # get_feature_names_out() returns names like "categorical__Month_Feb";
+    # the prefix before "__" is removed to make the table easier to read.
+    encoded_names = [
+        name.split("__", 1)[1] for name in demo_preprocessor.get_feature_names_out()
+    ]
+    encoded_df = pd.DataFrame(encoded, columns=encoded_names)
+
+    before, after = st.columns([2, 3])
+    with before:
+        st.markdown(f"**Before** - {len(CATEGORICAL_FEATURES)} categorical columns")
+        st.dataframe(df[CATEGORICAL_FEATURES].head(5))
+        st.dataframe(n_categories.to_frame())
+    with after:
+        month_cols = [c for c in encoded_names if c.startswith("Month_")]
+        visitor_cols = [c for c in encoded_names if c.startswith("VisitorType_")]
+        st.markdown(
+            f"**After** - the `Month` and `VisitorType` columns of the same 5 rows "
+            f"(in total {len(encoded_names) - len(NUMERIC_FEATURES)} one-hot columns)"
+        )
+        st.dataframe(encoded_df[month_cols + visitor_cols].head(5).astype(int))
+        st.markdown(
+            f"""
+The predictor table grows from **{len(NUMERIC_FEATURES) + len(CATEGORICAL_FEATURES)}
+columns** to **{len(encoded_names)} columns** ({len(NUMERIC_FEATURES)} numeric +
+{len(encoded_names) - len(NUMERIC_FEATURES)} one-hot). Note that the data
+contains only {df["Month"].nunique()} months (January and April are missing).
+The encoder uses `handle_unknown="ignore"`, so an unseen category in the user's
+input does not crash the app.
+"""
+        )
+
+    st.divider()
+
+    # ------------------------------------------------------------------
+    # Step 5 - Scale check and outliers
+    # ------------------------------------------------------------------
+    st.subheader("Step 5 - Scale check: is normalization needed?")
+    ranges = df[NUMERIC_FEATURES].agg(["min", "max", "mean", "std"]).T
+    ranges["range"] = ranges["max"] - ranges["min"]
+    ranges = ranges.sort_values("range", ascending=False)
+
+    chart, text = st.columns([3, 2])
+    with chart:
+        fig, ax = plt.subplots(figsize=(7, 4.5))
+        ax.barh(ranges.index, ranges["range"], color="#457b9d")
+        ax.set_xscale("log")  # ranges go from 0.2 to ~64,000
+        ax.invert_yaxis()      # largest range on top
+        ax.set_title("Value range (max - min) of each numeric variable")
+        ax.set_xlabel("Range (log scale)")
+        st.pyplot(fig)
+        plt.close(fig)
+    with text:
+        st.dataframe(ranges[["min", "max", "range"]].round(2), width="content")
+
+    st.markdown(
+        f"""
+**What we see:** the scales are very different. `ProductRelated_Duration`
+goes up to {df["ProductRelated_Duration"].max():,.0f} seconds, while
+`BounceRates` and `ExitRates` never exceed {df["ExitRates"].max():.1f} and
+`SpecialDay` lies between 0 and 1. Tab 2 also showed that most variables are
+strongly right-skewed with many outliers.
+
+**Decision: no normalization / standardization.** We use a **Random Forest**
+(see Tab 5). Its decision trees split one variable at a time with a threshold
+(e.g. "`PageValues` > 0.5?"), so the result does not change if a variable is
+multiplied or shifted - the scale does not matter. A distance-based model such
+as **kNN would need scaling**, because `ProductRelated_Duration` would dominate
+every distance. For the same reason the **outliers are kept**: they are real
+sessions (e.g. very long visits), not errors, and tree splits are not pulled by
+extreme values like a mean or a distance is.
+"""
+    )
+
+    st.divider()
+
+    # ------------------------------------------------------------------
+    # Summary
+    # ------------------------------------------------------------------
+    st.subheader("Summary - what goes into the model")
+    summary = pd.DataFrame(
+        {
+            "Step": [
+                "Missing values",
+                "Duplicate rows",
+                "Correlation analysis",
+                "Categorical encoding",
+                "Scaling",
+                "Outliers",
+            ],
+            "Finding": [
+                "None",
+                f"{extra_copies} identical one-page visits",
+                "BounceRates ~ ExitRates (r = 0.91), page counts ~ durations",
+                "7 categorical variables, 3 to 20 categories each",
+                "Ranges from 0.2 to ~64,000",
+                "Many, but real behaviour",
+            ],
+            "Decision in the model pipeline": [
+                "No imputer",
+                "Kept",
+                "All variables kept; compared in Tab 4",
+                "OneHotEncoder(handle_unknown='ignore'), fitted on the training set",
+                "Not needed for Random Forest",
+                "Kept",
+            ],
+        }
+    )
+    st.dataframe(summary, hide_index=True)
 with tab4:
     st.info("Coming soon: Random Forest feature importance and chi-squared test.")
 with tab5:
