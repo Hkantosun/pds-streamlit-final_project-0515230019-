@@ -1306,5 +1306,223 @@ it really is.
   sessions with a high predicted probability (shown in Tab 6).
 """
     )
+# @st.fragment: clicking a button or "Predict" in this tab reruns only this
+# function, not the whole app with all its charts, so the tab reacts quickly.
+@st.fragment
+def prediction_tab():
+    st.markdown(
+        "Enter the values of a browsing session and click **Predict**. The input "
+        "goes through **the same fitted pipeline** as the training and test data "
+        "(the one-hot encoder learned on the training set, then the Random "
+        "Forest), so it is processed exactly like the data the model learned from."
+    )
+
+    # Integer counts get whole-number inputs, the other numeric variables decimals.
+    COUNT_FEATURES = ["Administrative", "Informational", "ProductRelated"]
+    CODE_FEATURES = ["OperatingSystems", "Browser", "Region", "TrafficType"]
+    # Month names in calendar order (the data has no January and April).
+    MONTH_ORDER = ["Feb", "Mar", "May", "June", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+    def widget_key(column: str) -> str:
+        return f"input_{column}"
+
+    def to_widget_value(column: str, value):
+        """Convert a value from the data to the type its input widget expects."""
+        if column in COUNT_FEATURES or column in CODE_FEATURES:
+            return int(value)  # counts and integer category codes
+        if column == "Weekend":
+            return bool(value)
+        if column in NUMERIC_FEATURES:
+            return float(value)
+        return value
+
+    def fill_inputs(row: pd.Series) -> None:
+        """Write one session into the input widgets (via st.session_state)."""
+        for column in ALL_FEATURES:
+            st.session_state[widget_key(column)] = to_widget_value(column, row[column])
+
+    def fill_typical() -> None:
+        # Default values: median of each numeric variable and most frequent
+        # category, both computed on the training set.
+        typical = pd.Series(
+            {c: X_train[c].median() for c in NUMERIC_FEATURES}
+            | {c: X_train[c].mode()[0] for c in CATEGORICAL_FEATURES}
+        )
+        fill_inputs(typical)
+        st.session_state["loaded_example"] = None
+
+    def fill_example(buyer: bool) -> None:
+        """Load a random real session of the test set (buyer or non-buyer)."""
+        pool = X_test[y_test == buyer]
+        fill_inputs(pool.sample(1).iloc[0])
+        # Remember the real outcome, to compare it with the prediction.
+        st.session_state["loaded_example"] = buyer
+
+    # Fill the form with typical values the first time the tab is shown.
+    if widget_key("PageValues") not in st.session_state:
+        fill_typical()
+
+    st.markdown("**Quick start** - load values into the form:")
+    b1, b2, b3 = st.columns(3)
+    b1.button("Typical session (training medians)", on_click=fill_typical, width="stretch")
+    b2.button(
+        "Random real buyer from the test set",
+        on_click=fill_example,
+        args=(True,),
+        width="stretch",
+    )
+    b3.button(
+        "Random real non-buyer from the test set",
+        on_click=fill_example,
+        args=(False,),
+        width="stretch",
+    )
+
+    with st.form("prediction_form"):
+        col_pages, col_metrics, col_context = st.columns(3)
+
+        with col_pages:
+            st.markdown("**Pages visited and time spent**")
+            for column in [
+                "Administrative",
+                "Administrative_Duration",
+                "Informational",
+                "Informational_Duration",
+                "ProductRelated",
+                "ProductRelated_Duration",
+            ]:
+                is_count = column in COUNT_FEATURES
+                st.number_input(
+                    column,
+                    min_value=0 if is_count else 0.0,
+                    step=1 if is_count else 10.0,
+                    key=widget_key(column),
+                    help=VARIABLE_INFO[column],
+                )
+
+        with col_metrics:
+            st.markdown("**Google Analytics metrics**")
+            for column in ["BounceRates", "ExitRates"]:
+                st.slider(
+                    column,
+                    min_value=0.0,
+                    max_value=0.2,  # the maximum value in the data
+                    step=0.001,
+                    format="%.3f",
+                    key=widget_key(column),
+                    help=VARIABLE_INFO[column],
+                )
+            st.number_input(
+                "PageValues",
+                min_value=0.0,
+                step=1.0,
+                key=widget_key("PageValues"),
+                help=VARIABLE_INFO["PageValues"],
+            )
+            st.select_slider(
+                "SpecialDay",
+                options=sorted(X_train["SpecialDay"].unique().tolist()),
+                key=widget_key("SpecialDay"),
+                help=VARIABLE_INFO["SpecialDay"],
+            )
+
+        with col_context:
+            st.markdown("**Visit context**")
+            st.selectbox(
+                "Month", MONTH_ORDER, key=widget_key("Month"), help=VARIABLE_INFO["Month"]
+            )
+            st.selectbox(
+                "VisitorType",
+                sorted(X_train["VisitorType"].unique()),
+                key=widget_key("VisitorType"),
+                help=VARIABLE_INFO["VisitorType"],
+            )
+            st.selectbox(
+                "Weekend", [False, True], key=widget_key("Weekend"), help=VARIABLE_INFO["Weekend"]
+            )
+            # The category codes offered are exactly those seen in the training set.
+            for column in CODE_FEATURES:
+                st.selectbox(
+                    column,
+                    sorted(int(v) for v in X_train[column].unique()),
+                    key=widget_key(column),
+                    help=VARIABLE_INFO[column],
+                )
+
+        submitted = st.form_submit_button("Predict", type="primary", width="stretch")
+
+    if submitted:
+        # One-row DataFrame with the same columns (and order) as X_train.
+        user_input = pd.DataFrame(
+            [{column: st.session_state[widget_key(column)] for column in ALL_FEATURES}]
+        )
+        prediction = bool(model.predict(user_input)[0])
+        # predict_proba returns one column per class, in the order of model.classes_.
+        probabilities = dict(zip(model.classes_, model.predict_proba(user_input)[0]))
+        p_buy = probabilities[True]
+
+        result, reliability = st.columns([3, 2])
+        with result:
+            st.subheader("Prediction")
+            if prediction:
+                st.success(f"### ✅ Purchase\nThe model predicts that this session **ends with a purchase**.")
+            else:
+                st.error(f"### ❌ No purchase\nThe model predicts that this session **does not end with a purchase**.")
+
+            fig, ax = plt.subplots(figsize=(6, 1.6))
+            ax.barh(
+                ["No purchase", "Purchase"],
+                [probabilities[False], p_buy],
+                color=[CLASS_COLORS[False], CLASS_COLORS[True]],
+            )
+            for i, v in enumerate([probabilities[False], p_buy]):
+                ax.text(min(v + 0.01, 0.9), i, f"{v * 100:.1f}%", va="center")
+            ax.axvline(0.5, color="red", linestyle="--", linewidth=1)
+            ax.set_xlim(0, 1)
+            ax.set_xlabel("Predicted probability (share of the 200 trees voting for the class)")
+            ax.set_title("Class probabilities")
+            st.pyplot(fig)
+            plt.close(fig)
+
+        with reliability:
+            st.subheader("How reliable is it?")
+            st.metric("Model accuracy (test set)", f"{accuracy * 100:.2f}%")
+            st.metric("Error rate (test set)", f"{error_rate * 100:.2f}%")
+            st.caption(
+                f"About {error_rate * 100:.0f} in 100 test sessions were classified "
+                f"wrongly. Probabilities close to 50% are less certain than "
+                f"probabilities close to 0% or 100%. The model finds about half of "
+                f"the real buyers (see Tab 5), so a 'no purchase' prediction with a "
+                f"purchase probability of 30-50% still deserves attention."
+            )
+
+            real = st.session_state.get("loaded_example")
+            if real is not None:
+                st.info(
+                    f"The loaded test session really ended with "
+                    f"**{'a purchase' if real else 'no purchase'}** "
+                    f"(valid if you did not change the values). The model "
+                    f"was **{'right' if real == prediction else 'wrong'}** here."
+                )
+
+        with st.expander("Show what the model received (same pre-processing as the training data)"):
+            st.markdown("**Your input** (one row, same columns as the training data):")
+            st.dataframe(user_input, hide_index=True)
+            encoded_input = model.named_steps["preprocessing"].transform(user_input)
+            encoded_names = model.named_steps["preprocessing"].get_feature_names_out()
+            encoded_row = pd.Series(encoded_input[0], index=encoded_names)
+            st.markdown(
+                f"**After the fitted one-hot encoder:** {len(encoded_names)} columns. "
+                f"The one-hot columns that are 1 for your input:"
+            )
+            # Names look like "categorical__Month_Nov"; keep the active ones.
+            active = [
+                name.split("__", 1)[1]
+                for name in encoded_names
+                if name.startswith("categorical__") and encoded_row[name] == 1
+            ]
+            st.write(", ".join(f"`{c}`" for c in active))
+
+
 with tab6:
-    st.info("Coming soon: enter visitor session values and get a prediction.")
+    prediction_tab()
