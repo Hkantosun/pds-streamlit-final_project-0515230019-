@@ -6,7 +6,9 @@ Run locally with:  streamlit run app.py
 """
 
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
+import seaborn as sns
 import streamlit as st
 
 # ---------------------------------------------------------------------------
@@ -67,6 +69,10 @@ VARIABLE_INFO = {
     "Revenue": "TARGET - whether the session ended with a purchase",
 }
 
+# One fixed colour per class, used in every chart of the app.
+CLASS_COLORS = {False: "#9aa5b1", True: "#2a9d8f"}
+CLASS_ORDER = [False, True]
+
 # ---------------------------------------------------------------------------
 # Page configuration (must be the first Streamlit command)
 # ---------------------------------------------------------------------------
@@ -87,6 +93,76 @@ def load_data(path: str) -> pd.DataFrame:
 
 
 df = load_data(DATA_PATH)
+
+
+# ---------------------------------------------------------------------------
+# Helper functions for the chart explanations (Tab 2)
+# These compute the numbers that are quoted in the explanation text, so the
+# text stays correct when the user selects another variable.
+# ---------------------------------------------------------------------------
+def describe_skewness(series: pd.Series) -> str:
+    """Return a short sentence about the shape of a distribution."""
+    skew = series.skew()
+    zero_share = (series == 0).mean() * 100
+    if skew > 1:
+        shape = (
+            "**strongly right-skewed**: most sessions have small values and a "
+            "few sessions have very large ones (long tail to the right)"
+        )
+    elif skew > 0.5:
+        shape = "**moderately right-skewed**"
+    elif skew < -0.5:
+        shape = "**left-skewed**"
+    else:
+        shape = "**roughly symmetric**"
+    return (
+        f"The distribution is {shape} (skewness = {skew:.2f}). "
+        f"{zero_share:.1f}% of the sessions have the value 0."
+    )
+
+
+def describe_class_difference(data: pd.DataFrame, column: str) -> str:
+    """Compare a numeric variable between buyers and non-buyers."""
+    buyers = data.loc[data[TARGET], column]
+    non_buyers = data.loc[~data[TARGET], column]
+    # Difference of the class means, measured in standard deviations of the
+    # whole column, so different variables can be compared on one scale.
+    effect = abs(buyers.mean() - non_buyers.mean()) / data[column].std()
+    if effect > 0.5:
+        verdict = (
+            "The classes **clearly differ**, so this variable is likely a "
+            "**strong predictor** of a purchase."
+        )
+    elif effect > 0.2:
+        verdict = (
+            "The classes **differ moderately**, so this variable is likely "
+            "**useful**, but not decisive on its own."
+        )
+    else:
+        verdict = (
+            "The two classes **overlap heavily**, so this variable is "
+            "probably a **weak predictor** on its own."
+        )
+    return (
+        f"Buyers: median = {buyers.median():.3g}, mean = {buyers.mean():.3g}. "
+        f"Non-buyers: median = {non_buyers.median():.3g}, "
+        f"mean = {non_buyers.mean():.3g}. {verdict}"
+    )
+
+
+def describe_correlation(r: float) -> str:
+    """Translate a Pearson correlation coefficient into words."""
+    strength = abs(r)
+    if strength >= 0.7:
+        level = "strong"
+    elif strength >= 0.4:
+        level = "moderate"
+    elif strength >= 0.2:
+        level = "weak"
+    else:
+        level = "very weak / no"
+    direction = "positive" if r > 0 else "negative"
+    return f"{level} {direction}" if level != "very weak / no" else level
 
 # ---------------------------------------------------------------------------
 # Header
@@ -243,7 +319,221 @@ What this means for the next steps:
 
 # --- Remaining tabs: placeholders, built step by step ----------------------
 with tab2:
-    st.info("Coming soon: histogram, box plot and scatter plot with explanations.")
+    st.markdown(
+        "Three chart types are used: a **histogram** (distribution of one "
+        "variable), a **box plot** (one variable compared across the two "
+        "classes) and a **scatter plot** (relation of two variables, coloured "
+        "by class). You can choose the variables; the explanation next to each "
+        "chart is updated with the numbers of the selected variable. All charts "
+        "use the whole dataset, because they only explore the data and do not "
+        "change what the model learns from."
+    )
+
+    # ------------------------------------------------------------------
+    # Chart 1 - Histogram
+    # ------------------------------------------------------------------
+    st.subheader("1. Histogram - distribution of a numeric variable")
+    hist_col = st.selectbox(
+        "Variable for the histogram",
+        NUMERIC_FEATURES,
+        index=NUMERIC_FEATURES.index("PageValues"),
+        key="hist_col",
+    )
+    use_log = st.checkbox(
+        "Show on a log scale, log(1 + x) - only for display, the data is not changed",
+        value=True,
+        key="hist_log",
+    )
+
+    chart, text = st.columns([3, 2])
+    with chart:
+        plot_df = df[[hist_col, TARGET]].copy()
+        x_label = hist_col
+        if use_log:
+            # log1p = log(1 + x); it works with the many zero values.
+            plot_df[hist_col] = np.log1p(plot_df[hist_col])
+            x_label = f"log(1 + {hist_col})"
+
+        fig, ax = plt.subplots(figsize=(7, 4))
+        sns.histplot(
+            data=plot_df,
+            x=hist_col,
+            hue=TARGET,
+            hue_order=CLASS_ORDER,
+            palette=CLASS_COLORS,
+            bins=40,
+            stat="density",       # density instead of counts ...
+            common_norm=False,    # ... each class sums to 1, so the small
+            element="step",       # "True" class is still visible
+            ax=ax,
+        )
+        ax.set_title(f"Distribution of {hist_col} by Revenue")
+        ax.set_xlabel(x_label)
+        ax.set_ylabel("Density (each class scaled separately)")
+        st.pyplot(fig)
+        plt.close(fig)
+
+    with text:
+        st.markdown("**What the chart shows**")
+        st.markdown(
+            f"The distribution of `{hist_col}` for sessions without a purchase "
+            f"(grey) and with a purchase (green). "
+            + describe_skewness(df[hist_col])
+        )
+        st.markdown("**What it means for the classification**")
+        st.markdown(describe_class_difference(df, hist_col))
+        if hist_col == "PageValues":
+            pv_buy = df.loc[df["PageValues"] > 0, TARGET].mean() * 100
+            pv_zero = df.loc[df["PageValues"] == 0, TARGET].mean() * 100
+            st.markdown(
+                f"**Key observation:** sessions with `PageValues` > 0 end with a "
+                f"purchase in **{pv_buy:.1f}%** of the cases, sessions with "
+                f"`PageValues` = 0 only in **{pv_zero:.1f}%**. Visiting pages "
+                f"that led to purchases before is the strongest signal we see. "
+                f"The tall bar at 0 shows that almost all non-buyers have "
+                f"`PageValues` = 0, while most buyers lie to the right of it."
+            )
+
+    st.divider()
+
+    # ------------------------------------------------------------------
+    # Chart 2 - Box plot
+    # ------------------------------------------------------------------
+    st.subheader("2. Box plot - a numeric variable across the two classes")
+    box_col = st.selectbox(
+        "Variable for the box plot",
+        NUMERIC_FEATURES,
+        index=NUMERIC_FEATURES.index("ExitRates"),
+        key="box_col",
+    )
+    show_outliers = st.checkbox("Show outliers", value=True, key="box_outliers")
+
+    chart, text = st.columns([3, 2])
+    with chart:
+        fig, ax = plt.subplots(figsize=(7, 4))
+        sns.boxplot(
+            data=df,
+            x=TARGET,
+            y=box_col,
+            hue=TARGET,
+            order=CLASS_ORDER,
+            hue_order=CLASS_ORDER,
+            palette=CLASS_COLORS,
+            showfliers=show_outliers,
+            legend=False,
+            ax=ax,
+        )
+        ax.set_title(f"{box_col} for sessions without / with a purchase")
+        ax.set_xticks([0, 1], ["No purchase (False)", "Purchase (True)"])
+        ax.set_xlabel("Revenue")
+        ax.set_ylabel(box_col)
+        st.pyplot(fig)
+        plt.close(fig)
+
+    with text:
+        # Share of outliers with the 1.5 x IQR rule (the same rule the box
+        # plot uses to draw the points beyond the whiskers).
+        q1, q3 = df[box_col].quantile([0.25, 0.75])
+        iqr = q3 - q1
+        outlier_share = (
+            (df[box_col] < q1 - 1.5 * iqr) | (df[box_col] > q3 + 1.5 * iqr)
+        ).mean() * 100
+
+        st.markdown("**What the chart shows**")
+        st.markdown(
+            f"The box is the middle 50% of the sessions, the line in it is the "
+            f"median, and the points are outliers (beyond 1.5 x IQR). "
+            f"{outlier_share:.1f}% of all sessions are outliers for `{box_col}`."
+        )
+        st.markdown("**What it means for the classification**")
+        st.markdown(describe_class_difference(df, box_col))
+        if box_col == "ExitRates":
+            st.markdown(
+                "**Key observation:** buyers leave the site from fewer of the "
+                "pages they view - their exit rates are clearly lower. The "
+                "outliers are real visitor behaviour (e.g. one-page sessions), "
+                "not data errors, so we keep them; Random Forest is not "
+                "sensitive to them."
+            )
+
+    st.divider()
+
+    # ------------------------------------------------------------------
+    # Chart 3 - Scatter plot
+    # ------------------------------------------------------------------
+    st.subheader("3. Scatter plot - two numeric variables coloured by class")
+    sc_left, sc_right = st.columns(2)
+    with sc_left:
+        x_col = st.selectbox(
+            "X axis",
+            NUMERIC_FEATURES,
+            index=NUMERIC_FEATURES.index("BounceRates"),
+            key="scatter_x",
+        )
+    with sc_right:
+        y_col = st.selectbox(
+            "Y axis",
+            NUMERIC_FEATURES,
+            index=NUMERIC_FEATURES.index("ExitRates"),
+            key="scatter_y",
+        )
+
+    chart, text = st.columns([3, 2])
+    with chart:
+        fig, ax = plt.subplots(figsize=(7, 4.5))
+        sns.scatterplot(
+            data=df,
+            x=x_col,
+            y=y_col,
+            hue=TARGET,
+            hue_order=CLASS_ORDER,  # buyers are drawn last, i.e. on top
+            palette=CLASS_COLORS,
+            alpha=0.5,
+            s=14,
+            edgecolor=None,
+            ax=ax,
+        )
+        ax.set_title(f"{y_col} vs {x_col}, coloured by Revenue")
+        ax.set_xlabel(x_col)
+        ax.set_ylabel(y_col)
+        st.pyplot(fig)
+        plt.close(fig)
+
+    with text:
+        st.markdown("**What the chart shows**")
+        if x_col == y_col:
+            st.warning("Please choose two different variables.")
+        else:
+            r = df[x_col].corr(df[y_col])
+            st.markdown(
+                f"Each point is one session. The Pearson correlation between "
+                f"`{x_col}` and `{y_col}` is **r = {r:.2f}** "
+                f"({describe_correlation(r)} relationship)."
+            )
+            st.markdown("**What it means for the classification**")
+            if abs(r) >= 0.7:
+                st.markdown(
+                    "The two variables carry **almost the same information** "
+                    "(redundant). This is checked again with the correlation "
+                    "heatmap in Tab 3."
+                )
+            else:
+                st.markdown(
+                    "The two variables carry **different information**, so "
+                    "using both can help the model."
+                )
+            if {x_col, y_col} == {"BounceRates", "ExitRates"}:
+                # Sessions in the top-right corner: both rates at least 0.15.
+                corner = df[(df["BounceRates"] >= 0.15) & (df["ExitRates"] >= 0.15)]
+                st.markdown(
+                    f"**Key observation:** buyers (green) are concentrated in "
+                    f"the lower-left corner (low bounce and exit rates). In the "
+                    f"top-right corner (both rates >= 0.15, the maximum is 0.2) "
+                    f"there are {len(corner)} sessions and only "
+                    f"{corner[TARGET].mean() * 100:.1f}% of them end with a "
+                    f"purchase - typically visitors who opened one page and "
+                    f"left immediately."
+                )
 with tab3:
     st.info("Coming soon: missing values, correlation heatmap, encoding and scale check.")
 with tab4:
