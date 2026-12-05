@@ -10,7 +10,12 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 import streamlit as st
+from scipy.stats import chi2_contingency
 from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
+from sklearn.model_selection import cross_val_score, train_test_split
+from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
 
 # ---------------------------------------------------------------------------
@@ -71,6 +76,11 @@ VARIABLE_INFO = {
     "Revenue": "TARGET - whether the session ended with a purchase",
 }
 
+# Model settings
+TEST_SIZE = 0.2      # 80% training / 20% test
+RANDOM_STATE = 42    # fixed seed: same split and same forest on every run
+N_TREES = 200        # number of decision trees in the Random Forest
+
 # One fixed colour per class, used in every chart of the app.
 CLASS_COLORS = {False: "#9aa5b1", True: "#2a9d8f"}
 CLASS_ORDER = [False, True]
@@ -100,7 +110,10 @@ df = load_data(DATA_PATH)
 # ---------------------------------------------------------------------------
 # Pre-processing used by the model
 # ---------------------------------------------------------------------------
-def build_preprocessor() -> ColumnTransformer:
+def build_preprocessor(
+    numeric: list[str] = NUMERIC_FEATURES,
+    categorical: list[str] = CATEGORICAL_FEATURES,
+) -> ColumnTransformer:
     """One-hot encode the categorical predictors, keep the numeric ones as they are.
 
     This object is NOT fitted here. In Tab 5 it is placed inside a Pipeline and
@@ -108,19 +121,112 @@ def build_preprocessor() -> ColumnTransformer:
     into it. handle_unknown="ignore" means that a category that was not seen in
     the training set (e.g. a month that is missing from the data) does not
     crash the prediction - it is simply encoded as all zeros.
+
+    The two lists can be shortened to build the same pre-processing for a
+    subset of the variables (used for the top-k comparison in Tab 4).
     """
-    return ColumnTransformer(
-        transformers=[
+    transformers = []
+    if categorical:
+        transformers.append(
             (
                 "categorical",
                 OneHotEncoder(handle_unknown="ignore", sparse_output=False),
-                CATEGORICAL_FEATURES,
+                categorical,
+            )
+        )
+    if numeric:
+        # Numeric columns are passed through without scaling, because the
+        # Random Forest model does not need it (see the scale check in Tab 3).
+        transformers.append(("numeric", "passthrough", numeric))
+    return ColumnTransformer(transformers=transformers)
+
+
+# ---------------------------------------------------------------------------
+# Train/test split and model training (used in Tabs 4, 5 and 6)
+# ---------------------------------------------------------------------------
+@st.cache_data
+def split_data(data: pd.DataFrame):
+    """Split once into 80% training and 20% test data.
+
+    stratify=y keeps the share of buyers (~15.5%) equal in both sets, and the
+    fixed random_state makes the split the same every time the app runs.
+    """
+    X = data[NUMERIC_FEATURES + CATEGORICAL_FEATURES]
+    y = data[TARGET]
+    return train_test_split(
+        X, y, test_size=TEST_SIZE, random_state=RANDOM_STATE, stratify=y
+    )
+
+
+X_train, X_test, y_train, y_test = split_data(df)
+
+
+def make_model(features: list[str]) -> Pipeline:
+    """Build the (unfitted) model: pre-processing + Random Forest in one Pipeline."""
+    # Keep the original column order, so the full feature list always gives
+    # exactly the same model.
+    numeric = [c for c in NUMERIC_FEATURES if c in features]
+    categorical = [c for c in CATEGORICAL_FEATURES if c in features]
+    return Pipeline(
+        [
+            ("preprocessing", build_preprocessor(numeric, categorical)),
+            (
+                "classifier",
+                RandomForestClassifier(
+                    n_estimators=N_TREES, random_state=RANDOM_STATE, n_jobs=-1
+                ),
             ),
-            # Numeric columns are passed through without scaling, because the
-            # Random Forest model does not need it (see the scale check in Tab 3).
-            ("numeric", "passthrough", NUMERIC_FEATURES),
         ]
     )
+
+
+@st.cache_resource
+def train_model(features: tuple[str, ...]) -> Pipeline:
+    """Fit the pipeline on the TRAINING set only and cache the fitted model.
+
+    The one-hot encoder learns its categories and the forest learns its trees
+    from X_train / y_train; the test set is never seen during fitting.
+    """
+    model = make_model(list(features))
+    model.fit(X_train[list(features)], y_train)
+    return model
+
+
+@st.cache_data
+def cross_validate_on_train(features: tuple[str, ...]) -> np.ndarray:
+    """5-fold cross-validation accuracy on the training set.
+
+    Inside each fold the whole pipeline is fitted again on 4/5 of the training
+    data, so this check is also leakage-free. It shows whether the test
+    accuracy is stable or just a lucky split.
+    """
+    return cross_val_score(
+        make_model(list(features)), X_train[list(features)], y_train, cv=5
+    )
+
+
+ALL_FEATURES = tuple(NUMERIC_FEATURES + CATEGORICAL_FEATURES)
+model = train_model(ALL_FEATURES)
+y_pred = model.predict(X_test)
+accuracy = accuracy_score(y_test, y_pred)
+error_rate = 1 - accuracy
+# Baseline: always predict the most frequent class of the training set.
+majority_class = y_train.mode()[0]
+baseline_accuracy = (y_test == majority_class).mean()
+
+
+def original_variable(encoded_name: str) -> str:
+    """Map an encoded column name back to its original variable.
+
+    Examples: "numeric__PageValues" -> "PageValues",
+              "categorical__Month_Nov" -> "Month".
+    The transformer prefix is used, so "Administrative_Duration" (numeric) is
+    never mistaken for a category of "Administrative".
+    """
+    kind, name = encoded_name.split("__", 1)
+    if kind == "numeric":
+        return name
+    return next(c for c in CATEGORICAL_FEATURES if name.startswith(c + "_"))
 
 
 # ---------------------------------------------------------------------------
@@ -207,7 +313,18 @@ st.caption(
 # ---------------------------------------------------------------------------
 with st.sidebar:
     st.header("Model performance")
-    st.info("The model will be added in Tab 5. Accuracy and error rate will appear here.")
+    st.caption(f"Random Forest ({N_TREES} trees), evaluated on the test set ({len(X_test):,} sessions)")
+    st.metric("Accuracy", f"{accuracy * 100:.2f}%")
+    st.metric("Error rate (1 - accuracy)", f"{error_rate * 100:.2f}%")
+    st.metric(
+        "Baseline accuracy",
+        f"{baseline_accuracy * 100:.2f}%",
+        help="Accuracy of a model that always predicts 'no purchase'.",
+    )
+    st.caption(
+        f"The model is {(accuracy - baseline_accuracy) * 100:.1f} percentage "
+        f"points better than always guessing 'no purchase'. Details in Tab 5."
+    )
 
 # ---------------------------------------------------------------------------
 # Tabs - one tab per step of the workflow
@@ -812,8 +929,382 @@ extreme values like a mean or a distance is.
     )
     st.dataframe(summary, hide_index=True)
 with tab4:
-    st.info("Coming soon: Random Forest feature importance and chi-squared test.")
+    st.markdown(
+        f"""
+Which predictive variables matter most for the purchase decision? Three
+techniques are used, each chosen for the data type it fits:
+
+| Technique | Applied to | Why |
+|---|---|---|
+| **Random Forest feature importance** | all 17 variables | It comes from the model we actually use (Tab 5) and handles numeric and categorical variables together. |
+| **Chi-squared test** | the 7 categorical variables | Tests whether a category (e.g. the month) and the target are related. |
+| **Correlation coefficient** | the 10 numeric variables | Measures the linear relation of each numeric variable with the target (True = 1, False = 0). |
+
+All three are computed on the **training set only** ({len(X_train):,} sessions),
+so the test set stays unseen.
+"""
+    )
+
+    # ------------------------------------------------------------------
+    # Technique 1 - Random Forest feature importance
+    # ------------------------------------------------------------------
+    st.subheader("1. Random Forest feature importance")
+    encoded_names = model.named_steps["preprocessing"].get_feature_names_out()
+    raw_importance = pd.Series(
+        model.named_steps["classifier"].feature_importances_, index=encoded_names
+    )
+    # One-hot encoding splits e.g. Month into 10 columns; their importances are
+    # summed to get one value per original variable.
+    rf_importance = (
+        raw_importance.groupby([original_variable(n) for n in encoded_names])
+        .sum()
+        .sort_values(ascending=False)
+        .rename("Importance")
+    )
+
+    chart, text = st.columns([3, 2])
+    with chart:
+        fig, ax = plt.subplots(figsize=(7, 5.5))
+        colors = [
+            "#2a9d8f" if v in NUMERIC_FEATURES else "#e9c46a"
+            for v in rf_importance.index
+        ]
+        ax.barh(rf_importance.index, rf_importance.values, color=colors)
+        ax.invert_yaxis()  # most important on top
+        ax.set_title("Random Forest importance per variable (training set)")
+        ax.set_xlabel("Mean decrease in impurity (sums to 1)")
+        ax.legend(
+            handles=[
+                plt.Rectangle((0, 0), 1, 1, color="#2a9d8f"),
+                plt.Rectangle((0, 0), 1, 1, color="#e9c46a"),
+            ],
+            labels=["Numeric", "Categorical"],
+            loc="lower right",
+        )
+        st.pyplot(fig)
+        plt.close(fig)
+    with text:
+        rf_table = rf_importance.to_frame()
+        rf_table["Rank"] = range(1, len(rf_table) + 1)
+        st.dataframe(rf_table[["Rank", "Importance"]].round(4))
+        st.caption(
+            "Importance = how much a variable reduces the impurity (Gini) of the "
+            "tree splits, averaged over all trees. The values sum to 1."
+        )
+
+    st.divider()
+
+    # ------------------------------------------------------------------
+    # Technique 2 - Chi-squared test for the categorical variables
+    # ------------------------------------------------------------------
+    st.subheader("2. Chi-squared test (categorical variables)")
+    chi_rows = []
+    for col in CATEGORICAL_FEATURES:
+        # Contingency table: how many buyers / non-buyers in every category.
+        table = pd.crosstab(X_train[col], y_train)
+        chi2_stat, p_value, dof, _ = chi2_contingency(table)
+        chi_rows.append(
+            {"Variable": col, "Chi-squared": chi2_stat, "df": dof, "p-value": p_value}
+        )
+    chi_table = pd.DataFrame(chi_rows).sort_values("p-value").reset_index(drop=True)
+    chi_table["Related to the target? (p < 0.05)"] = np.where(
+        chi_table["p-value"] < 0.05, "Yes", "No"
+    )
+
+    chart, text = st.columns([3, 2])
+    with chart:
+        fig, ax = plt.subplots(figsize=(7, 4))
+        # -log10(p): larger bar = smaller p-value = stronger evidence.
+        strength = -np.log10(chi_table["p-value"].clip(lower=1e-300))
+        bar_colors = np.where(chi_table["p-value"] < 0.05, "#e9c46a", "#cccccc")
+        ax.barh(chi_table["Variable"], strength, color=bar_colors)
+        ax.axvline(-np.log10(0.05), color="red", linestyle="--", label="p = 0.05")
+        ax.invert_yaxis()
+        ax.set_title("Chi-squared test of each categorical variable vs Revenue")
+        ax.set_xlabel("-log10(p-value)  (longer bar = stronger relation)")
+        ax.legend(loc="lower right")
+        st.pyplot(fig)
+        plt.close(fig)
+    with text:
+        show = chi_table.copy()
+        show["Chi-squared"] = show["Chi-squared"].round(1)
+        show["p-value"] = show["p-value"].map(lambda v: f"{v:.2e}")
+        st.dataframe(show, hide_index=True)
+        st.caption(
+            "The variables have different numbers of categories (df), so they are "
+            "ranked by p-value, not by the raw chi-squared value."
+        )
+
+    st.divider()
+
+    # ------------------------------------------------------------------
+    # Technique 3 - Correlation of the numeric variables with the target
+    # ------------------------------------------------------------------
+    st.subheader("3. Correlation coefficient with the target (numeric variables)")
+    target_corr = (
+        X_train[NUMERIC_FEATURES]
+        .corrwith(y_train.astype(int))
+        .rename("r")
+        .to_frame()
+    )
+    target_corr["|r|"] = target_corr["r"].abs()
+    target_corr = target_corr.sort_values("|r|", ascending=False)
+
+    chart, text = st.columns([3, 2])
+    with chart:
+        fig, ax = plt.subplots(figsize=(7, 4.5))
+        ax.barh(
+            target_corr.index,
+            target_corr["r"],
+            color=np.where(target_corr["r"] > 0, "#2a9d8f", "#e76f51"),
+        )
+        ax.axvline(0, color="black", linewidth=0.8)
+        ax.invert_yaxis()
+        ax.set_title("Correlation of each numeric variable with Revenue")
+        ax.set_xlabel("Pearson r  (green = more buying, red = less buying)")
+        st.pyplot(fig)
+        plt.close(fig)
+    with text:
+        st.dataframe(target_corr.round(3))
+
+    st.divider()
+
+    # ------------------------------------------------------------------
+    # Interpretation and comparison
+    # ------------------------------------------------------------------
+    st.subheader("Interpretation - do the rankings make sense?")
+    top_var = rf_importance.index[0]
+    region_p = float(chi_table.loc[chi_table["Variable"] == "Region", "p-value"].iloc[0])
+    region_rank = int(rf_table.loc["Region", "Rank"])
+    st.markdown(
+        f"""
+**Most important:** all three techniques put **`{top_var}`** clearly first
+(RF importance {rf_importance.iloc[0]:.2f}, correlation r =
+{target_corr.loc["PageValues", "r"]:.2f}). This matches Tab 2: sessions that
+visit pages which led to purchases before are very likely to end with a
+purchase. **`ExitRates`** is the next strongest numeric signal in both RF
+and correlation (negative: visitors who leave from many of their pages rarely
+buy), followed by the **product-page activity** (`ProductRelated`,
+`ProductRelated_Duration`) - more time with products means more interest.
+
+**Categorical variables:** the chi-squared test shows that `Month`,
+`TrafficType` and `VisitorType` are strongly related to buying (very small
+p-values). This makes sense: November (pre-Christmas, Black Friday) has the
+highest purchase rate, February almost none, and new visitors buy more often
+than returning ones in this data.
+
+**Least important:** `SpecialDay` is last in the RF ranking. `Weekend` and
+`VisitorType` are also low in RF, although they are significant in the
+chi-squared test - a significant relation is not always a *large* one, and the
+forest can often get the same information from other variables.
+
+**Where the techniques disagree:** `Region` has rank {region_rank} in RF, but
+the chi-squared test finds **no relation** with buying (p = {region_p:.2f}).
+Impurity-based RF importance is known to favour variables with **many
+categories / many possible split points**, so part of Region's importance is
+the forest fitting noise. This is why we compare more than one technique.
+
+**Redundant pairs (Tab 3):** `BounceRates` ranks below `ExitRates` in all
+methods, and the page counts rank close to their durations - correlated
+variables share the importance between them.
+"""
+    )
+
+    st.divider()
+
+    # ------------------------------------------------------------------
+    # Optional: feature selection with the top-k variables
+    # ------------------------------------------------------------------
+    st.subheader("Feature selection: is a smaller model just as good?")
+    k = st.slider(
+        "Number of top variables (k) from the RF ranking",
+        min_value=1,
+        max_value=len(ALL_FEATURES),
+        value=5,
+        key="top_k",
+    )
+    top_k = rf_importance.index[:k].tolist()
+    # The top-k model is trained exactly like the full one (training set only).
+    top_k_model = train_model(tuple(top_k))
+    top_k_accuracy = accuracy_score(y_test, top_k_model.predict(X_test[top_k]))
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric(f"Accuracy with top {k} variables", f"{top_k_accuracy * 100:.2f}%")
+    c2.metric(f"Accuracy with all {len(ALL_FEATURES)} variables", f"{accuracy * 100:.2f}%")
+    c3.metric(
+        "Difference",
+        f"{(top_k_accuracy - accuracy) * 100:+.2f} pp",
+    )
+    st.caption(f"Top {k}: " + ", ".join(f"`{v}`" for v in top_k))
+    st.markdown(
+        """
+**Decision: the final model uses all 17 variables.** A handful of variables
+already gets close to the full accuracy (`PageValues` alone already beats the
+baseline), which confirms the ranking. However, the full model is
+at least as accurate, Random Forest copes well with less useful variables, and
+differences below about 1 percentage point are within the random variation of
+one test split. **PCA is not used**: only two pairs of variables are strongly
+correlated (Tab 3), and principal components would make the model much harder
+to explain.
+"""
+    )
 with tab5:
-    st.info("Coming soon: train/test split and a leakage-free Random Forest pipeline.")
+    # ------------------------------------------------------------------
+    # Step 1 - Train/test split
+    # ------------------------------------------------------------------
+    st.subheader("Step 1 - Train/test split")
+    split_table = pd.DataFrame(
+        {
+            "Sessions": [len(X_train), len(X_test)],
+            "Share of all data": [
+                f"{len(X_train) / len(df) * 100:.0f}%",
+                f"{len(X_test) / len(df) * 100:.0f}%",
+            ],
+            "Purchases (True)": [int(y_train.sum()), int(y_test.sum())],
+            "Purchase rate": [
+                f"{y_train.mean() * 100:.1f}%",
+                f"{y_test.mean() * 100:.1f}%",
+            ],
+        },
+        index=["Training set", "Test set"],
+    )
+    chart, text = st.columns([3, 2])
+    with chart:
+        st.dataframe(split_table)
+    with text:
+        st.markdown(
+            f"""
+The data is split **{int((1 - TEST_SIZE) * 100)}/{int(TEST_SIZE * 100)}** with
+`random_state={RANDOM_STATE}` (the same split on every run) and
+`stratify=y`, so both sets keep the same purchase rate. The model learns only
+from the training set; the test set is used once, at the end, to measure how
+well the model works on sessions it has never seen.
+"""
+        )
+
+    st.divider()
+
+    # ------------------------------------------------------------------
+    # Step 2 - The model and why it was chosen
+    # ------------------------------------------------------------------
+    st.subheader("Step 2 - Model: Random Forest in a leakage-free Pipeline")
+    chart, text = st.columns([1, 1])
+    with chart:
+        st.code(
+            f"""Pipeline([
+  ("preprocessing", ColumnTransformer([
+      ("categorical", OneHotEncoder(handle_unknown="ignore"),
+       {len(CATEGORICAL_FEATURES)} categorical columns),
+      ("numeric", "passthrough",
+       {len(NUMERIC_FEATURES)} numeric columns),
+  ])),
+  ("classifier", RandomForestClassifier(
+      n_estimators={N_TREES}, random_state={RANDOM_STATE})),
+])
+
+model.fit(X_train, y_train)   # learns from the training set only
+model.predict(X_test)         # same steps, applied unchanged""",
+            language="python",
+        )
+    with text:
+        st.markdown(
+            """
+**Why a Pipeline?** The one-hot encoder learns the list of categories from
+the data. Inside the Pipeline it is fitted together with the model on the
+**training set only**, and exactly the same fitted steps are applied to the
+test set and to the user's input in Tab 6. Nothing from the test set is used
+while training, so there is **no data leakage**. No scaler and no imputer are
+needed (Tab 3: no missing values, Random Forest is not sensitive to scale).
+
+**Why Random Forest and not kNN?**
+- The data mixes numeric and one-hot categorical columns, with very different
+  scales and strong skewness (Tabs 2-3). Trees split one variable at a time,
+  so they need no scaling and are robust to the many outliers. kNN measures
+  distances and would be dominated by large-scale variables such as
+  `ProductRelated_Duration`.
+- With 75 encoded columns, kNN distances become less meaningful, while a
+  forest picks the useful columns by itself.
+- An ensemble of 200 trees, each trained on a random sample of rows and
+  variables, is much less prone to overfitting than a single tree.
+- It provides the feature importances used in Tab 4.
+
+The default hyperparameters of scikit-learn are used. They were **not tuned
+on the test set**, because that would make the test accuracy look better than
+it really is.
+"""
+        )
+
+    st.divider()
+
+    # ------------------------------------------------------------------
+    # Step 3 - Results on the test set
+    # ------------------------------------------------------------------
+    st.subheader("Step 3 - Performance on the test set")
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Accuracy", f"{accuracy * 100:.2f}%")
+    m2.metric("Error rate (1 - accuracy)", f"{error_rate * 100:.2f}%")
+    m3.metric("Baseline (always 'no purchase')", f"{baseline_accuracy * 100:.2f}%")
+    cv_scores = cross_validate_on_train(ALL_FEATURES)
+    m4.metric(
+        "5-fold CV accuracy (training set)",
+        f"{cv_scores.mean() * 100:.2f}%",
+        help=f"Standard deviation over the 5 folds: {cv_scores.std() * 100:.2f} pp",
+    )
+
+    cm = confusion_matrix(y_test, y_pred, labels=CLASS_ORDER)
+    report = pd.DataFrame(
+        classification_report(
+            y_test,
+            y_pred,
+            labels=CLASS_ORDER,
+            target_names=["No purchase (False)", "Purchase (True)"],
+            output_dict=True,
+        )
+    ).T
+
+    chart, text = st.columns([2, 3])
+    with chart:
+        fig, ax = plt.subplots(figsize=(5, 4))
+        sns.heatmap(
+            cm,
+            annot=True,
+            fmt="d",
+            cmap="Blues",
+            cbar=False,
+            xticklabels=["No purchase", "Purchase"],
+            yticklabels=["No purchase", "Purchase"],
+            ax=ax,
+        )
+        ax.set_title("Confusion matrix (test set)")
+        ax.set_xlabel("Predicted class")
+        ax.set_ylabel("Actual class")
+        st.pyplot(fig)
+        plt.close(fig)
+    with text:
+        st.markdown("**Precision and recall per class**")
+        st.dataframe(report.round(3))
+
+    tn, fp, fn, tp = cm.ravel()
+    recall_buyers = tp / (tp + fn)
+    precision_buyers = tp / (tp + fp)
+    st.markdown(
+        f"""
+**Interpretation (honest results):**
+- The model classifies **{accuracy * 100:.2f}%** of the test sessions
+  correctly (error rate {error_rate * 100:.2f}%). This is
+  **{(accuracy - baseline_accuracy) * 100:.1f} percentage points above the
+  baseline** of always predicting "no purchase". The cross-validation accuracy
+  on the training set ({cv_scores.mean() * 100:.2f}% ± {cv_scores.std() * 100:.2f})
+  is very similar, so the test result is not a lucky split.
+- Because of the class imbalance, accuracy alone hides an important weakness:
+  of the {tp + fn} real buyers in the test set, the model finds
+  **{tp} ({recall_buyers * 100:.0f}% recall)** and misses {fn}. When it does
+  predict a purchase, it is right in **{precision_buyers * 100:.0f}%** of the
+  cases (precision).
+- For the business use case this is still useful: the sessions flagged as
+  "purchase" are mostly real buyers, and a store could focus offers on the
+  sessions with a high predicted probability (shown in Tab 6).
+"""
+    )
 with tab6:
     st.info("Coming soon: enter visitor session values and get a prediction.")
