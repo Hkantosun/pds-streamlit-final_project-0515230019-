@@ -44,4 +44,21 @@ python data/make_dataset.py
 
 ## AI Use Statement
 
-_To be completed: which AI tool was used, for which parts, and how the output was checked._
+I used an AI assistant, **Claude (Anthropic), through Claude Code**, during this project.
+
+**What the AI was used for**
+- Planning: splitting the project requirements into steps (one tab at a time) and choosing the dataset and the model.
+- Code: the AI wrote the first version of `app.py`, `data/make_dataset.py` and `requirements.txt`, and explained the code to me line by line in Turkish.
+- Text: drafting the explanations shown in the app and this README.
+- Checking: running automated tests of the app (Streamlit `AppTest`) and comparing the written claims in the app against the real numbers in the data.
+
+**What I did**
+- I chose the project direction at each step (dataset, language, order of the tabs) and decided to change the dataset from Online Shoppers to the Long Beach Animal Shelter data.
+- I went through the code and the explanations to understand how each part works (pre-processing, the leakage-free Pipeline, feature importance, the model and the prediction form).
+- I deployed the app on Streamlit Community Cloud and checked it in the browser.
+
+**How the output was checked**
+- Every number and statement in the app (class shares, missing-value rates, feature importance, accuracy) is computed from the data when the app runs, or was checked against the data. Several wrong statements in early drafts were found this way and corrected.
+- The model is trained only on the training set inside a scikit-learn `Pipeline`, so the test accuracy is not affected by data leakage.
+
+I am responsible for the final content of this project and can explain how every part of the code works.
