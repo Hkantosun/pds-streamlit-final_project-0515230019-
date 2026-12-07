@@ -41,6 +41,7 @@ python data/make_dataset.py
 - Streamlit documentation - https://docs.streamlit.io
 - scikit-learn documentation (Pipeline, ColumnTransformer, SimpleImputer, OneHotEncoder, RandomForestClassifier) - https://scikit-learn.org
 - SciPy documentation (`scipy.stats.chi2_contingency`) - https://docs.scipy.org
+- Cramér, H. (1946). *Mathematical Methods of Statistics*. Princeton University Press (Cramér's V, used in Tab 4).
 
 ## AI Use Statement
 
