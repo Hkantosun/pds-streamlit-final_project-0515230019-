@@ -731,8 +731,8 @@ with tab2:
             st.markdown(
                 "**Key observation:** the boxes overlap a lot - age alone "
                 "separates the classes only weakly. The outliers are old "
-                "animals (up to 30 years, e.g. parrots and tortoises live "
-                "long); they are real, not errors, so they are kept. Random "
+                "animals - mostly old dogs and cats, plus a few long-living "
+                "reptiles (up to 30 years); they are real, not errors, so they are kept. Random "
                 "Forest is not sensitive to them."
             )
 
@@ -761,7 +761,12 @@ with tab2:
     chart, text = st.columns([3, 2])
     with chart:
         plot_df = df[[x_col, y_col, TARGET]].dropna()
-        if {x_col, y_col} == {"latitude", "longitude"}:
+        if x_col == y_col:
+            # A variable against itself is not a meaningful scatter plot
+            # (and the column would appear twice in plot_df). The warning is
+            # shown in the text column next to the chart.
+            pass
+        elif {x_col, y_col} == {"latitude", "longitude"}:
             # Many animals share the same rounded location: one point per
             # location, size = number of animals, colour = share leaving alive.
             plot_df = (
@@ -798,10 +803,11 @@ with tab2:
                 )
             ax.legend(title=TARGET)
             ax.set_title(f"{y_col} vs {x_col}, coloured by outcome")
-        ax.set_xlabel(x_col)
-        ax.set_ylabel(y_col)
-        st.pyplot(fig)
-        plt.close(fig)
+        if x_col != y_col:
+            ax.set_xlabel(x_col)
+            ax.set_ylabel(y_col)
+            st.pyplot(fig)
+            plt.close(fig)
 
     with text:
         st.markdown("**What the chart shows**")
@@ -906,8 +912,8 @@ with tab2:
         elif bar_col == "animal_type":
             st.markdown(
                 "**Key observation:** wild animals and 'other' animals leave "
-                "alive much less often than cats and dogs; dogs have the best "
-                "chances. Wild animals often arrive injured, and a release back "
+                "alive much less often than cats and dogs; more than 9 in 10 "
+                "dogs leave alive. Wild animals often arrive injured, and a release back "
                 "to the wild is only possible if they recover fully."
             )
 
@@ -1032,7 +1038,7 @@ would be data leakage and the model would look perfect but be useless:
 - `latitude` / `longitude`: **{outside_coords} locations** lie outside the
   served area (e.g. in Florida or Northern California) - geocoding errors,
   set to missing. The area is a fixed box, not learned from the data.
-- `intake_subtype`, `jurisdiction`: a few empty cells.
+- `intake_subtype`: a few empty cells.
 - `secondary_color` empty means *single-coloured*; it was filled with `none`,
   which is a real category, not an estimate.
 """
@@ -1050,10 +1056,13 @@ that the age is missing carries information.
 - Numeric variables: fill with the **median** of the training set - the
   median is robust to the strongly skewed age distribution (Tab 2), the mean
   would be pulled up by the few very old animals. With `add_indicator=True` an
-  extra 0/1 column `missingindicator_age_years` keeps the information "age
-  was unknown".
+  extra 0/1 column is added for every numeric variable with missing values
+  (`missingindicator_age_years`, and the same for `latitude` / `longitude`),
+  so the information "this value was unknown" is kept.
 - Categorical variables: fill with the **most frequent category** of the
-  training set (only {int(df['intake_subtype'].isna().sum())} + {int(df['jurisdiction'].isna().sum())} cells).
+  training set (only {int(df['intake_subtype'].isna().sum())} empty cells in
+  `intake_subtype`). The imputer is also part of the pipeline for the other
+  categorical variables, so an empty value in new data cannot crash the model.
 """
     )
 
@@ -1177,7 +1186,7 @@ are grouped into one `infrequent_sklearn` column (`min_frequency={MIN_FREQUENCY}
             f"""
 The predictor table grows from **{len(ALL_FEATURES)} columns** to
 **{len(encoded_names)} columns**. Without grouping it would have
-{int(n_categories.sum()) + len(NUMERIC_FEATURES) + 1} columns. The encoder uses
+{int(n_categories.sum()) + len(NUMERIC_FEATURES) + sum(c.startswith('missingindicator') for c in encoded_names)} columns. The encoder uses
 `handle_unknown="infrequent_if_exist"`: a category that never appeared in the
 training data (e.g. a new colour typed by the user in Tab 6) is treated as
 *infrequent* instead of crashing the app.
@@ -1248,7 +1257,7 @@ values the way a mean or a distance is.
                 "Describe the target (leakage)",
                 "Spayed/Neutered written at the end of the stay",
                 "Double spaces and a typo in the labels",
-                "Age 12% missing (not at random), wrong coordinates",
+                f"Age {df['age_years'].isna().mean() * 100:.0f}% missing (not at random), wrong coordinates",
                 "No redundant numeric pairs",
                 f"{len(CATEGORICAL_FEATURES)} variables, up to {n_categories.max()} categories",
                 "Very different ranges",
@@ -1296,7 +1305,7 @@ so the test set stays unseen.
         model.named_steps["classifier"].feature_importances_, index=encoded_names
     )
     # One-hot encoding splits e.g. animal_type into several columns; their
-    # importances (and the missing-age indicator for age) are summed to get one
+    # importances (and the missing-value indicators) are summed to get one
     # value per original variable.
     rf_importance = (
         raw_importance.groupby([original_variable(n) for n in encoded_names])
@@ -1587,10 +1596,10 @@ needed (Tab 3: Random Forest is not sensitive to scale).
   variables, is much less prone to overfitting than a single tree.
 - It provides the feature importances used in Tab 4.
 
-The default hyperparameters of scikit-learn are used; only the number of
-trees was set to {N_TREES} to keep the app within the memory limit of
-Streamlit Cloud. Nothing was **tuned on the test set**, because that would
-make the test accuracy look better than it really is.
+The default hyperparameters of scikit-learn are used ({N_TREES} trees,
+fully grown); only `random_state` is fixed, so the result is the same on every
+run. Nothing was **tuned on the test set**, because that would make the test
+accuracy look better than it really is.
 """
         )
 
@@ -1790,7 +1799,7 @@ def prediction_tab():
             )
             st.checkbox(
                 "Location unknown", key="location_unknown",
-                help="The fitted imputer fills in the training medians.",
+                help="The fitted imputer fills in the training medians and sets the missing-location indicators.",
             )
 
         submitted = st.form_submit_button("Predict", type="primary", width="stretch")
@@ -1835,7 +1844,7 @@ def prediction_tab():
                 ax.text(min(v + 0.01, 0.9), i, f"{v * 100:.1f}%", va="center")
             ax.axvline(0.5, color="black", linestyle="--", linewidth=1)
             ax.set_xlim(0, 1)
-            ax.set_xlabel(f"Predicted probability (share of the {N_TREES} trees voting for the class)")
+            ax.set_xlabel(f"Predicted probability (average over the {N_TREES} trees)")
             ax.set_title("Class probabilities")
             st.pyplot(fig)
             plt.close(fig)
