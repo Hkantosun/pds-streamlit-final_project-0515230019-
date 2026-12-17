@@ -4,7 +4,7 @@ Term project for **Programming for Data Science**: an interactive Streamlit app 
 
 - **Student:** Hakan Tosun
 - **Student number:** 0515230019
-- **App link:** https://pds-hakan-tosun-0515230019.streamlit.app/
+- **App link:** https://hakan-tosun.streamlit.app/
 
 ## Problem
 
